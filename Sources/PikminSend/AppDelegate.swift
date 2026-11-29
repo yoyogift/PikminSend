@@ -15,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var receiverPeekPanel = ReceiverPeekPanel()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        APNGFrameCache.shared.preloadAll()
         setupNetworking()
         setupStatusBar()
         setupFnMonitor()

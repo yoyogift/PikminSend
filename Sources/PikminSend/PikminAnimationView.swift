@@ -3,6 +3,102 @@ import AppKit
 import ImageIO
 import SwiftUI
 
+/// 預先在背景解碼並快取 APNG 影格，避免每次召喚或切換動畫時重讀磁碟造成畫面空白。
+final class APNGFrameCache: @unchecked Sendable {
+    static let shared = APNGFrameCache()
+
+    private let lock = NSLock()
+    private var cache: [URL: [CGImage]] = [:]
+    private let decodeQueue = DispatchQueue(label: "com.kokoa.PikminSend.apng", qos: .userInitiated, attributes: .concurrent)
+
+    private init() {}
+
+    func cachedFrames(for url: URL) -> [CGImage]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return cache[url]
+    }
+
+    func store(_ frames: [CGImage], for url: URL) {
+        lock.lock()
+        cache[url] = frames
+        lock.unlock()
+    }
+
+    /// App 啟動時在背景預載所有皮克敏動畫，召喚時即可瞬間顯示
+    func preloadAll() {
+        let names = ["pikmin_idle", "pikmin_carry", "pikmin_peek_idle", "pikmin_peek_wave"]
+        for name in names {
+            guard let url = Bundle.main.url(forResource: name, withExtension: "png") else { continue }
+            decodeQueue.async {
+                if self.cachedFrames(for: url) != nil { return }
+                let frames = Self.decodeAllFrames(from: url)
+                if !frames.isEmpty {
+                    self.store(frames, for: url)
+                }
+            }
+        }
+    }
+
+    func firstFrameSync(for url: URL) -> CGImage? {
+        if let cached = cachedFrames(for: url)?.first { return cached }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let opts: CFDictionary = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+        return CGImageSourceCreateImageAtIndex(source, 0, opts)
+    }
+
+    /// 載入指定 APNG：若已快取直接回傳；否則先立刻回傳第 0 格讓畫面馬上出現，再背景解完剩餘影格
+    func load(
+        url: URL,
+        onFirstFrame: @escaping @Sendable (CGImage) -> Void,
+        onAllFrames: @escaping @Sendable ([CGImage]) -> Void
+    ) {
+        if let cached = cachedFrames(for: url) {
+            onAllFrames(cached)
+            return
+        }
+        decodeQueue.async {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return }
+            let count = CGImageSourceGetCount(source)
+            guard count > 0 else { return }
+
+            let opts: CFDictionary = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+            var loaded: [CGImage] = []
+            loaded.reserveCapacity(count)
+
+            if let first = CGImageSourceCreateImageAtIndex(source, 0, opts) {
+                loaded.append(first)
+                onFirstFrame(first)
+            }
+            if count > 1 {
+                for i in 1..<count {
+                    if let img = CGImageSourceCreateImageAtIndex(source, i, opts) {
+                        loaded.append(img)
+                    }
+                }
+            }
+            if !loaded.isEmpty {
+                self.store(loaded, for: url)
+                onAllFrames(loaded)
+            }
+        }
+    }
+
+    private static func decodeAllFrames(from url: URL) -> [CGImage] {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return [] }
+        let count = CGImageSourceGetCount(source)
+        let opts: CFDictionary = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+        var loaded: [CGImage] = []
+        loaded.reserveCapacity(count)
+        for i in 0..<count {
+            if let img = CGImageSourceCreateImageAtIndex(source, i, opts) {
+                loaded.append(img)
+            }
+        }
+        return loaded
+    }
+}
+
 struct PikminAnimationView: View {
     let resourceName: String
     let hasItem: Bool
@@ -96,6 +192,8 @@ private final class APNGContainerNSView: NSView {
         layer?.backgroundColor = NSColor.clear.cgColor
         imageLayer.contentsGravity = .resizeAspect
         imageLayer.backgroundColor = NSColor.clear.cgColor
+        imageLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        imageLayer.frame = bounds
         layer?.addSublayer(imageLayer)
     }
 
@@ -103,6 +201,15 @@ private final class APNGContainerNSView: NSView {
 
     override func layout() {
         super.layout()
+        syncLayerFrame()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        syncLayerFrame()
+    }
+
+    private func syncLayerFrame() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         imageLayer.frame = bounds
@@ -119,31 +226,58 @@ private final class APNGContainerNSView: NSView {
         currentURL = url
         shouldLoop = loop
         timer?.invalidate()
+        timer = nil
         frames.removeAll()
         frameIndex = 0
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return }
-            let count = CGImageSourceGetCount(source)
-            var loaded: [CGImage] = []
-            loaded.reserveCapacity(count)
-            for i in 0..<count {
-                if let img = CGImageSourceCreateImageAtIndex(source, i, nil) {
-                    loaded.append(img)
+        if let cached = APNGFrameCache.shared.cachedFrames(for: url), !cached.isEmpty {
+            applyFrames(cached)
+            return
+        }
+
+        // 即使預載尚未完成，也在顯示當下同步畫出第 0 格（約 20ms），保證不會出現「只有路牌沒有皮克敏」
+        if let first = APNGFrameCache.shared.firstFrameSync(for: url) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            imageLayer.contents = first
+            CATransaction.commit()
+        }
+
+        APNGFrameCache.shared.load(
+            url: url,
+            onFirstFrame: { [weak self] first in
+                DispatchQueue.main.async {
+                    guard let self, self.currentURL == url, self.frames.isEmpty else { return }
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    self.imageLayer.contents = first
+                    CATransaction.commit()
+                }
+            },
+            onAllFrames: { [weak self] loaded in
+                DispatchQueue.main.async {
+                    guard let self, self.currentURL == url, !loaded.isEmpty else { return }
+                    self.applyFrames(loaded)
                 }
             }
-            DispatchQueue.main.async {
-                guard let self, !loaded.isEmpty else { return }
-                self.frames = loaded
-                self.imageLayer.contents = loaded[0]
-                self.startTimer()
-            }
-        }
+        )
+    }
+
+    private func applyFrames(_ loaded: [CGImage]) {
+        frames = loaded
+        frameIndex = 0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        imageLayer.frame = bounds
+        imageLayer.contents = loaded[0]
+        CATransaction.commit()
+        startTimer()
     }
 
     private func startTimer() {
+        timer?.invalidate()
         let newTimer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 guard let self, !self.frames.isEmpty else { return }
                 let nextIndex = self.frameIndex + 1
                 if nextIndex >= self.frames.count {

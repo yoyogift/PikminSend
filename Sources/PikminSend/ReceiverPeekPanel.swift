@@ -175,7 +175,6 @@ struct ReceiverPeekView: View {
                         }
                     }
                 )
-                .id(animName)
                 .offset(x: -44)
             } else {
                 VStack(spacing: -2) {

@@ -3,21 +3,48 @@ import SwiftUI
 
 enum BasketPayload: Equatable {
     case empty
-    case file(URL)
+    /// 一或多個檔案／資料夾（資料夾於傳送時自動壓縮為 zip）
+    case files([URL])
     case text(String, isClipboard: Bool)
 
     var summary: String {
         switch self {
         case .empty:
             return "籃子是空的（右鍵或拖曳檔案裝入）"
-        case .file(let url):
-            return "檔案：\(url.lastPathComponent)"
+        case .files(let urls):
+            if urls.count == 1, let url = urls.first {
+                if Self.isDirectory(url) {
+                    return "資料夾：\(url.lastPathComponent)（傳送時自動壓縮 zip）"
+                }
+                return "檔案：\(url.lastPathComponent)"
+            }
+            let folderCount = urls.filter(Self.isDirectory).count
+            let fileCount = urls.count - folderCount
+            var parts: [String] = []
+            if fileCount > 0 { parts.append("\(fileCount) 個檔案") }
+            if folderCount > 0 { parts.append("\(folderCount) 個資料夾") }
+            return "籃子裡有 " + parts.joined(separator: "、")
         case .text(let content, let isClipboard):
             let prefix = isClipboard ? "剪貼板" : "文字"
             let singleLine = content.replacingOccurrences(of: "\n", with: " ")
             let clipped = singleLine.count > 22 ? String(singleLine.prefix(22)) + "…" : singleLine
             return "\(prefix)：\(clipped)"
         }
+    }
+
+    /// 把新拖入的項目加入籃子（同一路徑不重複）
+    func adding(_ newURLs: [URL]) -> BasketPayload {
+        var merged: [URL] = []
+        if case .files(let existing) = self { merged = existing }
+        for url in newURLs where !merged.contains(where: { $0.standardizedFileURL == url.standardizedFileURL }) {
+            merged.append(url)
+        }
+        return merged.isEmpty ? self : .files(merged)
+    }
+
+    static func isDirectory(_ url: URL) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
     }
 }
 
@@ -75,9 +102,6 @@ final class PetOverlayPanel: NSPanel {
             setFrameOrigin(NSPoint(x: x, y: y))
         }
         viewModel.resetForAppearance()
-        Task {
-            await discovery.refreshAll()
-        }
         alphaValue = 0
         makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -85,6 +109,12 @@ final class PetOverlayPanel: NSPanel {
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.22
             animator().alphaValue = 1
+        }
+
+        // 等視窗淡入完成後再背景掃描，不與皮克敏動畫搶資源
+        Task {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            await discovery.refreshAll()
         }
     }
 
@@ -125,14 +155,20 @@ final class PetOverlayViewModel: ObservableObject {
     func pickFile() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
         panel.prompt = "放進籃子"
-        if panel.runModal() == .OK, let url = panel.url {
-            isError = false
-            statusNote = ""
-            payload = .file(url)
+        panel.message = "可多選檔案或資料夾，資料夾會在傳送時自動壓縮成 zip"
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            addFiles(panel.urls)
         }
+    }
+
+    func addFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        isError = false
+        statusNote = ""
+        payload = payload.adding(urls)
     }
 
     func loadClipboard() {
@@ -177,7 +213,17 @@ final class PetOverlayViewModel: ObservableObject {
 
         Task {
             do {
-                try await LocalSendClient.shared.send(payload: currentPayload, to: peer, localPort: myPort)
+                try await LocalSendClient.shared.send(
+                    payload: currentPayload,
+                    to: peer,
+                    localPort: myPort,
+                    progress: { note in
+                        Task { @MainActor in
+                            guard self.isSending else { return }
+                            self.statusNote = note
+                        }
+                    }
+                )
                 isError = false
                 statusNote = "已送達 \(peer.alias)！"
                 withAnimation(.easeIn(duration: 0.7)) {
@@ -260,22 +306,34 @@ struct PetOverlayView: View {
                         resourceName: (viewModel.payload != .empty && Bundle.main.url(forResource: "pikmin_carry", withExtension: "png") != nil) ? "pikmin_carry" : "pikmin_idle",
                         hasItem: viewModel.payload != .empty
                     )
-                    .id(viewModel.payload == .empty ? "idle" : "carry")
                         .contentShape(Rectangle())
                         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-                            guard let provider = providers.first else { return false }
-                            provider.loadItem(forTypeIdentifier: "public.file-url", options: nil) { item, _ in
-                                if let data = item as? Data,
-                                   let url = URL(dataRepresentation: data, relativeTo: nil) {
-                                    Task { @MainActor in
-                                        viewModel.payload = .file(url)
+                            let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier("public.file-url") }
+                            guard !fileProviders.isEmpty else { return false }
+                            let group = DispatchGroup()
+                            let collector = DroppedURLCollector()
+                            for provider in fileProviders {
+                                group.enter()
+                                provider.loadItem(forTypeIdentifier: "public.file-url", options: nil) { item, _ in
+                                    if let data = item as? Data,
+                                       let url = URL(dataRepresentation: data, relativeTo: nil) {
+                                        collector.append(url)
+                                    } else if let url = item as? URL {
+                                        collector.append(url)
                                     }
+                                    group.leave()
+                                }
+                            }
+                            group.notify(queue: .main) {
+                                let urls = collector.urls
+                                Task { @MainActor in
+                                    viewModel.addFiles(urls)
                                 }
                             }
                             return true
                         }
                         .contextMenu {
-                            Button("選擇檔案放入籃子…") { viewModel.pickFile() }
+                            Button("選擇檔案或資料夾放入籃子…") { viewModel.pickFile() }
                             Button("貼上剪貼板文字") { viewModel.loadClipboard() }
                             Button("輸入文字訊息…") { viewModel.showTextComposer.toggle() }
                             Divider()
@@ -348,6 +406,23 @@ struct PetOverlayView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         .padding(.bottom, 8)
+    }
+}
+
+private final class DroppedURLCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [URL] = []
+
+    func append(_ url: URL) {
+        lock.lock()
+        storage.append(url)
+        lock.unlock()
+    }
+
+    var urls: [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
     }
 }
 

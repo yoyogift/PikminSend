@@ -24,7 +24,7 @@ final class SettingsWindowController {
         let hosting = NSHostingController(rootView: view)
 
         let newWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 430, height: 420),
+            contentRect: NSRect(x: 0, y: 0, width: 440, height: 530),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -43,9 +43,10 @@ final class SettingsWindowController {
 private final class SettingsViewModel: ObservableObject {
     @Published var customAlias: String = LocalIdentity.customAlias
     @Published var savedToast = false
+    @Published var newIPInput = ""
     @Published var hasAccessibility = ShiftDoubleTapMonitor.hasAccessibilityPermission
 
-    private let discovery: DiscoveryManager
+    let discovery: DiscoveryManager
     private var activeObserver: NSObjectProtocol?
 
     init(discovery: DiscoveryManager) {
@@ -92,6 +93,13 @@ private final class SettingsViewModel: ObservableObject {
         }
     }
 
+    func addIP() {
+        let trimmed = newIPInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        discovery.addSavedIP(trimmed)
+        newIPInput = ""
+    }
+
     func requestAccessibility() {
         ShiftDoubleTapMonitor.promptAccessibilityPermission()
     }
@@ -105,7 +113,7 @@ private struct SettingsView: View {
     @ObservedObject var viewModel: SettingsViewModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 8) {
                 Text("對外顯示名稱 (Sender)")
                     .font(.headline)
@@ -125,6 +133,49 @@ private struct SettingsView: View {
                 Text(viewModel.savedToast ? "已更新名稱：\(LocalIdentity.alias)" : "目前對外顯示為：\(LocalIdentity.alias)")
                     .font(.caption)
                     .foregroundStyle(viewModel.savedToast ? .green : .secondary)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("常用裝置 IP（Tailscale / 區網手動加入）")
+                    .font(.headline)
+                HStack(spacing: 8) {
+                    TextField("例如 100.x.y.z 或 192.168.0.x", text: $viewModel.newIPInput)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { viewModel.addIP() }
+                    Button("加入") {
+                        viewModel.addIP()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                if !viewModel.discovery.savedIPs.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(viewModel.discovery.savedIPs, id: \.self) { ip in
+                                HStack(spacing: 4) {
+                                    Text(ip)
+                                        .font(.caption)
+                                    Button {
+                                        viewModel.discovery.removeSavedIP(ip)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color.secondary.opacity(0.14), in: Capsule())
+                            }
+                        }
+                    }
+                } else {
+                    Text("若使用 App Store 版 Tailscale 無法自動掃描，把對方 IP 加在這裡即可每次自動連線。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Divider()
@@ -174,7 +225,7 @@ private struct SettingsView: View {
             Spacer(minLength: 0)
         }
         .padding(20)
-        .frame(width: 430, height: 410)
+        .frame(width: 440, height: 520)
     }
 }
 

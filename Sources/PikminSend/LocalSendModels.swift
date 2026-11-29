@@ -110,7 +110,11 @@ struct LocalSendPeer: Identifiable, Equatable {
 }
 
 enum LocalIdentity {
+    /// 優先使用客戶端 TLS 憑證的 SHA-256，新版 LocalSend 會在 prepare-upload 驗證兩者一致
     static let fingerprint: String = {
+        if let tlsFingerprint = TLSIdentity.shared?.fingerprint {
+            return tlsFingerprint
+        }
         let key = "PikminSend.Fingerprint"
         if let existing = UserDefaults.standard.string(forKey: key), !existing.isEmpty {
             return existing
